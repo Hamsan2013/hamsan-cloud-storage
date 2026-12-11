@@ -369,7 +369,6 @@ async def receive_addfile_message(update: Update, context: ContextTypes.DEFAULT_
     if not msg or not user:
         return ConversationHandler.END
 
-    # Support forwarded channel posts directly
     if msg.forward_origin and getattr(msg.forward_origin, "chat", None):
         origin_chat = msg.forward_origin.chat
         origin_msg_id = getattr(msg.forward_origin, "message_id", None)
@@ -525,4 +524,5 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
     async with get_session() as session:
         if data in ("admin:panel", "admin:stats"):
             await query.answer()
-            text, policy, force_sub = await render_admin_panel_te
+            text, policy, force_sub = await render_admin_panel_text(session)
+            await query.edit_messag
