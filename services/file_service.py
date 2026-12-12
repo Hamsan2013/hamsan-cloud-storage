@@ -3,6 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 from models import (
     Category,
+    Collection,
     DEFAULT_CATEGORIES,
     DownloadHistory,
     FileRecord,
@@ -17,9 +18,8 @@ from services.telegram_service import ExtractedMediaMetadata
 def format_file_size(size_bytes: int | None) -> str:
     if size_bytes is None or size_bytes <= 0:
         return "Unknown"
-    units = ["B", "KB", "MB", "GB", "TB"]
     size = float(size_bytes)
-    for unit in units:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
         if size < 1024.0:
             return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
         size /= 1024.0
@@ -36,57 +36,37 @@ class FileService:
 
     async def seed_categories(self, session: AsyncSession) -> None:
         for name, slug, desc in DEFAULT_CATEGORIES:
-            exists = await session.execute(
-                select(Category).where(Category.slug == slug)
-            )
+            exists = await session.execute(select(Category).where(Category.slug == slug))
             if exists.scalar_one_or_none() is None:
                 session.add(Category(name=name, slug=slug, description=desc))
         await session.flush()
 
-    async def get_or_resolve_category(
-        self,
-        session: AsyncSession,
-        category_name: str,
-    ) -> Category:
-        cleaned = category_name.strip()
+    async def get_or_resolve_category(self, session: AsyncSession, category_name: str) -> Category:
+        cleaned = category_name.strip().lower()
         res = await session.execute(
             select(Category).where(
-                or_(
-                    func.lower(Category.name) == cleaned.lower(),
-                    func.lower(Category.slug) == cleaned.lower(),
-                )
+                or_(func.lower(Category.name) == cleaned, func.lower(Category.slug) == cleaned)
             )
         )
         category = res.scalar_one_or_none()
         if category is not None:
             return category
 
-        # Fallback to "Other"
-        fallback_res = await session.execute(
-            select(Category).where(Category.slug == "other")
-        )
-        fallback = fallback_res.scalar_one_or_none()
+        fallback = (await session.execute(select(Category).where(Category.slug == "other"))).scalar_one_or_none()
         if fallback is not None:
             return fallback
 
         await self.seed_categories(session)
-        fallback_res = await session.execute(
-            select(Category).where(Category.slug == "other")
-        )
-        return fallback_res.scalar_one()
+        return (await session.execute(select(Category).where(Category.slug == "other"))).scalar_one()
 
-    async def list_categories_with_counts(
-        self,
-        session: AsyncSession,
-    ) -> list[tuple[Category, int]]:
+    async def list_categories_with_counts(self, session: AsyncSession) -> list[tuple[Category, int]]:
         stmt = (
-            select(Category, func.count(FileRecord.id).label("cnt"))
+            select(Category, func.count(FileRecord.id))
             .outerjoin(FileRecord, FileRecord.category_id == Category.id)
             .group_by(Category.id)
             .order_by(Category.id.asc())
         )
-        res = await session.execute(stmt)
-        return [(row[0], int(row[1])) for row in res.all()]
+        return [(row[0], int(row[1])) for row in (await session.execute(stmt)).all()]
 
     async def add_file_record(
         self,
@@ -112,14 +92,16 @@ class FileService:
         )
         if dup_check.scalar_one_or_none() is not None:
             raise DuplicateFileError(
-                f"Message #{metadata.message_id} is already registered under keyword '{kw.keyword}'."
+                f"Message #{metadata.message_id} is already registered under '{kw.keyword}'."
             )
 
+        col_res = await session.execute(select(Collection).where(Collection.keyword_id == kw.id))
+        collection = col_res.scalar_one_or_none()
         category = await self.get_or_resolve_category(session, category_name)
 
         record = FileRecord(
             keyword_id=kw.id,
-            collection_id=kw.collection.id if kw.collection else None,
+            collection_id=collection.id if collection else None,
             category_id=category.id,
             title=title.strip()[:512],
             file_name=metadata.file_name,
@@ -131,6 +113,8 @@ class FileService:
             source_message_id=metadata.message_id,
             added_by=added_by,
         )
+        record.keyword = kw
+        record.category = category
         session.add(record)
         await session.flush()
         return record
@@ -144,21 +128,14 @@ class FileService:
         return res.scalar_one_or_none()
 
     async def get_files_by_keyword(
-        self,
-        session: AsyncSession,
-        raw_keyword: str,
-        offset: int = 0,
-        limit: int = 10,
+        self, session: AsyncSession, raw_keyword: str, offset: int = 0, limit: int = 10
     ) -> tuple[Keyword | None, list[FileRecord], int]:
         kw = await self.keyword_service.get_by_keyword(session, raw_keyword)
         if kw is None:
             return None, [], 0
-
-        total_res = await session.execute(
-            select(func.count(FileRecord.id)).where(FileRecord.keyword_id == kw.id)
-        )
-        total = total_res.scalar_one()
-
+        total = (
+            await session.execute(select(func.count(FileRecord.id)).where(FileRecord.keyword_id == kw.id))
+        ).scalar_one()
         res = await session.execute(
             select(FileRecord)
             .options(joinedload(FileRecord.category), joinedload(FileRecord.keyword))
@@ -170,22 +147,14 @@ class FileService:
         return kw, list(res.scalars().all()), total
 
     async def get_files_by_category(
-        self,
-        session: AsyncSession,
-        category_id: int,
-        offset: int = 0,
-        limit: int = 10,
+        self, session: AsyncSession, category_id: int, offset: int = 0, limit: int = 10
     ) -> tuple[Category | None, list[FileRecord], int]:
-        cat_res = await session.execute(select(Category).where(Category.id == category_id))
-        category = cat_res.scalar_one_or_none()
+        category = (await session.execute(select(Category).where(Category.id == category_id))).scalar_one_or_none()
         if category is None:
             return None, [], 0
-
-        total_res = await session.execute(
-            select(func.count(FileRecord.id)).where(FileRecord.category_id == category_id)
-        )
-        total = total_res.scalar_one()
-
+        total = (
+            await session.execute(select(func.count(FileRecord.id)).where(FileRecord.category_id == category_id))
+        ).scalar_one()
         res = await session.execute(
             select(FileRecord)
             .options(joinedload(FileRecord.category), joinedload(FileRecord.keyword))
@@ -197,44 +166,37 @@ class FileService:
         return category, list(res.scalars().all()), total
 
     async def search_files(
-        self,
-        session: AsyncSession,
-        query: str,
-        offset: int = 0,
-        limit: int = 10,
+        self, session: AsyncSession, query: str, offset: int = 0, limit: int = 10
     ) -> tuple[list[FileRecord], int]:
         cleaned = query.strip().lower()
         if not cleaned:
             return [], 0
-
         pattern = f"%{cleaned}%"
-        condition = or_(
+        cond = or_(
             func.lower(FileRecord.title).like(pattern),
             func.lower(func.coalesce(FileRecord.file_name, "")).like(pattern),
             func.lower(Keyword.keyword).like(pattern),
             func.lower(Category.name).like(pattern),
         )
-
-        count_stmt = (
-            select(func.count(FileRecord.id))
-            .join(Keyword, FileRecord.keyword_id == Keyword.id)
-            .join(Category, FileRecord.category_id == Category.id)
-            .where(condition)
-        )
-        total = (await session.execute(count_stmt)).scalar_one()
-
+        total = (
+            await session.execute(
+                select(func.count(FileRecord.id))
+                .join(Keyword, FileRecord.keyword_id == Keyword.id)
+                .join(Category, FileRecord.category_id == Category.id)
+                .where(cond)
+            )
+        ).scalar_one()
         stmt = (
             select(FileRecord)
             .options(joinedload(FileRecord.category), joinedload(FileRecord.keyword))
             .join(Keyword, FileRecord.keyword_id == Keyword.id)
             .join(Category, FileRecord.category_id == Category.id)
-            .where(condition)
+            .where(cond)
             .order_by(FileRecord.id.asc())
             .offset(offset)
             .limit(limit)
         )
-        files = list((await session.execute(stmt)).scalars().all())
-        return files, total
+        return list((await session.execute(stmt)).scalars().all()), total
 
     async def delete_file(self, session: AsyncSession, file_id: int) -> bool:
         record = await self.get_file_by_id(session, file_id)
@@ -244,27 +206,13 @@ class FileService:
         await session.flush()
         return True
 
-    async def record_download(
-        self,
-        session: AsyncSession,
-        user_id: int,
-        file_record: FileRecord,
-    ) -> None:
+    async def record_download(self, session: AsyncSession, user_id: int, file_record: FileRecord) -> None:
         file_record.download_count += 1
-        session.add(
-            DownloadHistory(
-                user_id=user_id,
-                file_id=file_record.id,
-                keyword_id=file_record.keyword_id,
-            )
-        )
+        session.add(DownloadHistory(user_id=user_id, file_id=file_record.id, keyword_id=file_record.keyword_id))
         await session.flush()
 
     async def get_user_downloads(
-        self,
-        session: AsyncSession,
-        user_id: int,
-        limit: int = 15,
+        self, session: AsyncSession, user_id: int, limit: int = 15
     ) -> list[tuple[DownloadHistory, FileRecord]]:
         stmt = (
             select(DownloadHistory, FileRecord)
@@ -274,25 +222,17 @@ class FileService:
             .order_by(DownloadHistory.downloaded_at.desc())
             .limit(limit)
         )
-        res = await session.execute(stmt)
-        return [(row[0], row[1]) for row in res.all()]
+        return [(row[0], row[1]) for row in (await session.execute(stmt)).all()]
 
     async def get_system_stats(self, session: AsyncSession) -> dict[str, int]:
-        users_count = (await session.execute(select(func.count(User.id)))).scalar_one()
-        approved_count = (
-            await session.execute(select(func.count(User.id)).where(User.is_approved.is_(True)))
-        ).scalar_one()
-        files_count = (await session.execute(select(func.count(FileRecord.id)))).scalar_one()
-        keywords_count = (await session.execute(select(func.count(Keyword.id)))).scalar_one()
-        downloads_count = (await session.execute(select(func.count(DownloadHistory.id)))).scalar_one()
-        imports_count = (await session.execute(select(func.count(ImportHistory.id)))).scalar_one()
-
         return {
-            "users": users_count,
-            "approved_users": approved_count,
-            "files": files_count,
-            "keywords": keywords_count,
-            "downloads": downloads_count,
-            "imports": imports_count,
-        }
-      
+            "users": (await session.execute(select(func.count(User.id)))).scalar_one(),
+            "approved_users": (
+                await session.execute(select(func.count(User.id)).where(User.is_approved.is_(True)))
+            ).scalar_one(),
+            "files": (await session.execute(select(func.count(FileRecord.id)))).scalar_one(),
+            "keywords": (await session.execute(select(func.count(Keyword.id)))).scalar_one(),
+            "downloads": (await session.execute(select(func.count(DownloadHistory.id)))).scalar_one(),
+            "imports": (await session.execute(select(func.count(ImportHistory.id)))).scalar_one(),
+            }
+                                
